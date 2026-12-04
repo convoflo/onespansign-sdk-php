@@ -8,7 +8,12 @@ use alexdemers\OneSpanSign\Models\Role;
 use alexdemers\OneSpanSign\Models\Document;
 use alexdemers\OneSpanSign\Models\Package;
 use alexdemers\OneSpanSign\Models\Signer;
+use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use Psr\Http\Message\RequestInterface;
 use Illuminate\Support\Collection;
 use Karriere\JsonDecoder\JsonDecoder;
 use Psr\Http\Message\ResponseInterface;
@@ -28,6 +33,20 @@ use alexdemers\OneSpanSign\Models\Transformers\SignerTransformer;
 class Client
 {
 	const VERSION = 11.27;
+
+	/**
+	 * Seconds to wait for a response. Uploads and downloads get LONG_TIMEOUT instead.
+	 */
+	const TIMEOUT = 30;
+
+	const LONG_TIMEOUT = 120;
+
+	const CONNECT_TIMEOUT = 5;
+
+	/**
+	 * Attempts after the first one, for a failure that is likely to pass (see shouldRetry).
+	 */
+	const MAX_RETRIES = 2;
 
 	/**
 	 * @var \GuzzleHttp\Client
@@ -72,12 +91,59 @@ class Client
 	 * Client constructor.
 	 * @param string|null $api_key
 	 * @param string|null $base_url
+	 * @param callable|null $handler  Guzzle handler, to replace the network in tests (e.g. a MockHandler)
 	 */
-	public function __construct(?string $api_key = null, ?string $base_url = null)
+	public function __construct(?string $api_key = null, ?string $base_url = null, ?callable $handler = null)
 	{
-		$this->apiKey = $this->setApiKey($api_key);
+		$this->setApiKey($api_key);
 		$this->baseUrl = $base_url;
-		$this->client = new \GuzzleHttp\Client();
+
+		$stack = HandlerStack::create($handler);
+		$stack->push(Middleware::retry([self::class, 'shouldRetry']), 'retry');
+
+		$this->client = new \GuzzleHttp\Client([
+			'handler' => $stack,
+			'connect_timeout' => self::CONNECT_TIMEOUT,
+			'timeout' => self::TIMEOUT,
+		]);
+	}
+
+	/**
+	 * Whether a failed call is retried. Only failures that are likely to pass on a second try are
+	 * retried, and a call that may have changed something is never sent twice:
+	 *
+	 * - 409 ("Please re-submit your request"), 429 and 503 mean OneSpan did not process the call:
+	 *   retried for every method.
+	 * - 502, 504, 524 (OneSpan's edge gave up on its origin) and a connection that failed or broke:
+	 *   OneSpan may have processed the call, so only methods that are safe to repeat are retried.
+	 * - 500: retried for GET only, since a write that failed with 500 tends to fail again.
+	 * - A timeout is not retried: it already held the caller for TIMEOUT seconds.
+	 */
+	public static function shouldRetry(int $retries, RequestInterface $request, ?ResponseInterface $response = null, $exception = null): bool
+	{
+		if ($retries >= self::MAX_RETRIES) {
+			return false;
+		}
+
+		$method = strtoupper($request->getMethod());
+		$repeatable = in_array($method, ['GET', 'HEAD', 'PUT', 'DELETE'], true);
+		$status = $response ? $response->getStatusCode() : null;
+
+		if ($status === null && $exception instanceof RequestException) {
+			$status = $exception->getResponse() ? $exception->getResponse()->getStatusCode() : null;
+		}
+
+		if ($status !== null) {
+			return in_array($status, [409, 429, 503], true)
+				|| ($repeatable && in_array($status, [502, 504, 524], true))
+				|| ($method === 'GET' && $status === 500);
+		}
+
+		if (!$exception instanceof ConnectException && !$exception instanceof RequestException) {
+			return false;
+		}
+
+		return $repeatable && ($exception->getHandlerContext()['errno'] ?? null) !== CURLE_OPERATION_TIMEOUTED;
 	}
 
 	/**
@@ -175,7 +241,8 @@ class Client
 		$package->withDocuments(array_values($package->getDocuments()));
 
 		$response = $this->parseResponse($this->sendRequest('post', 'packages', [
-			'multipart' => array_merge([['name' => 'payload', 'contents' => json_encode($package)]], $files)
+			'multipart' => array_merge([['name' => 'payload', 'contents' => json_encode($package)]], $files),
+			'timeout' => self::LONG_TIMEOUT,
 		]));
 
 		$package = $this->getPackage($response->id);
@@ -252,7 +319,8 @@ class Client
 	public function getPackageEvidenceSummary(Package $package, string $filename)
 	{
 		return $this->sendRequest('get', "packages/{$package->getId()}/evidence/summary", [
-		    'sink' => $filename
+		    'sink' => $filename,
+		    'timeout' => self::LONG_TIMEOUT,
         ], "application/pdf");
 	}
 
@@ -297,7 +365,8 @@ class Client
 					'contents' => fopen($path, 'r'),
 					'filename' => pathinfo($path, PATHINFO_BASENAME)
 				]
-			]
+			],
+			'timeout' => self::LONG_TIMEOUT,
 		], 'text/html'), Document::class);
 	}
 
@@ -429,7 +498,8 @@ class Client
 	public function getDocumentAsPdf(Package $package, Document $document, string $filename): ResponseInterface
 	{
 		return $this->sendRequest('get', "packages/{$package->getId()}/documents/{$document->getId()}/pdf", [
-		    'sink' => $filename
+		    'sink' => $filename,
+		    'timeout' => self::LONG_TIMEOUT,
         ]);
 	}
 
@@ -448,7 +518,8 @@ class Client
 		return $this->sendRequest('get', "packages/{$package->getId()}/documents/zip", [
 			'query' => [
 				'flatten' => var_export($flatten, true)
-			]
+			],
+			'timeout' => self::LONG_TIMEOUT,
 		])->getBody();
 	}
 
@@ -547,7 +618,7 @@ class Client
 	 * @param bool $is_array
 	 * @return mixed
 	 */
-	protected function parseResponse(ResponseInterface $response, string $class = null, bool $is_array = false)
+	protected function parseResponse(ResponseInterface $response, ?string $class = null, bool $is_array = false)
 	{
 		if ($response->getBody()->getSize() === 0) {
 			return null;

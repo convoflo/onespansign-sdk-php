@@ -20,6 +20,13 @@ class Approval extends Model
 	protected $role = '';
 
 	/**
+	 * When the signer signed this approval (ISO 8601), or null while it is not signed. Read only:
+	 * null is left out when the approval is sent to OneSpan.
+	 * @var string|null
+	 */
+	protected $signed = null;
+
+	/**
 	 * @return array
 	 */
 	public function getFields(): array
@@ -68,6 +75,17 @@ class Approval extends Model
 	/**
 	 * @return string
 	 */
+	public function getSigned(): ?string
+	{
+		return $this->signed;
+	}
+
+	public function withSigned(?string $signed): self
+	{
+		$this->signed = $signed;
+		return $this;
+	}
+
 	public function getId(): string
 	{
 		return $this->id;
